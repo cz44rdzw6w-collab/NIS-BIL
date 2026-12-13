@@ -71,6 +71,112 @@
     }
   }
 
+  /* ================= Мұғалімге жіберу (Supabase) =================
+   * Нәтижелер AI-Зертхананың кестесінен бөлек, `nis_bil_results` кестесіне жазылады.
+   * Кесте құру SQL-і: supabase/schema.sql
+   */
+  const SB = window.APP_CONFIG || {};
+  const SB_URL = (SB.supabaseUrl || "").trim().replace(/\/+$/, "");
+  const SB_KEY = (SB.supabaseKey || "").trim();
+  const SB_TABLE = (SB.supabaseTable || "nis_bil_results").trim();
+  const supabaseEnabled = /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(SB_URL) && !!SB_KEY;
+  // Профильдегі «мұғалімге жіберілсін» белгісі кемінде бір арна бапталса көрінеді
+  const shareEnabled = teacherEnabled || supabaseEnabled;
+  const OUTBOX_KEY = "daiyndyq-outbox-v1";
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+
+  // Бір жазбаны Supabase кестесіне қосады. Бұл ID бұрын жазылған болса (409), сәтті деп есептейміз.
+  async function postSupabase(row) {
+    try {
+      const res = await fetch(`${SB_URL}/rest/v1/${encodeURIComponent(SB_TABLE)}`, {
+        method: "POST",
+        headers: { apikey: SB_KEY, "Content-Type": "application/json", Prefer: "return=minimal" },
+        body: JSON.stringify(row),
+      });
+      return res.ok || res.status === 409;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  const examTitle = (examId) => (EXAMS[examId] ? EXAMS[examId].title : examId);
+  const int = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : null);
+
+  function supabaseRow(kind, d) {
+    return {
+      id: d.id,
+      sent_at: new Date().toISOString(),
+      student_id: d.sid || null,
+      student_name: d.name || null,
+      student_class: d.className || null,
+      exam: examTitle(d.exam),
+      kind,
+      stream: d.stream || null,
+      subject: d.subject || null,
+      title: d.title || null,
+      correct: int(d.correct),
+      total: int(d.total),
+      percent: int(d.percent),
+      result_date: d.date || null,
+      streak: int(d.streak),
+      details: d.details || null,
+      payload: d,
+    };
+  }
+
+  // Трекердегі ҮБС пен күнделікті мақсатты Supabase жазбасына айналдырады
+  function trackerRow(payload) {
+    const subjects = Object.values(EXAMS[payload.exam].streams)[0].subjects;
+    const titleOf = (id) => { const s = subjects.find((x) => x.id === id); return s ? s.title : id; };
+    if (payload.type === "ubs") {
+      const pcts = ubsPercents({ scores: payload.scores });
+      const details = Object.entries(payload.scores)
+        .map(([id, v]) => `${titleOf(id)}: ${v.s}/${v.m}${id in pcts ? ` (${pcts[id]}%)` : ""}`).join("; ");
+      return supabaseRow("ubs", Object.assign({}, payload, {
+        id: `ubs-${payload.sid}-${payload.exam}-${payload.rid}`,
+        title: `${examTitle(payload.exam)} · ҮБС ${payload.date}`,
+        percent: avgOf(pcts), details,
+      }));
+    }
+    const names = (payload.subjects || []).map(titleOf).join(", ");
+    return supabaseRow("day", Object.assign({}, payload, {
+      id: `day-${payload.sid}-${payload.exam}-${payload.date}`,
+      title: `${examTitle(payload.exam)} · Күнделікті мақсат ${payload.date}`,
+      details: names || "Белгіленді",
+    }));
+  }
+
+  // ҮБС және күнделікті мақсат: бапталған барлық арнаға (Google Sheets, Supabase) жібереді
+  async function sendToTeacherAll(payload) {
+    let ok = true;
+    if (teacherEnabled) ok = (await sendToTeacher(payload)) && ok;
+    if (supabaseEnabled) ok = (await postSupabase(trackerRow(payload))) && ok;
+    return ok;
+  }
+
+  // Тест нәтижелері мен профиль: жіберілмегендері кезекте (outbox) сақталып, кейін қайта жіберіледі
+  function queueSupabase(row) {
+    if (!supabaseEnabled) return;
+    const box = read(OUTBOX_KEY, []);
+    box.push(row);
+    write(OUTBOX_KEY, box.slice(-200));
+    flushOutbox();
+  }
+  let flushing = null;
+  function flushOutbox() {
+    if (!supabaseEnabled) return Promise.resolve();
+    if (flushing) return flushing;
+    flushing = (async () => {
+      for (const row of read(OUTBOX_KEY, [])) {
+        if (!(await postSupabase(row))) break; // байланыс жоқ: қалғанын кейін жібереміз
+        write(OUTBOX_KEY, read(OUTBOX_KEY, []).filter((r) => r.id !== row.id));
+      }
+    })().finally(() => { flushing = null; });
+    return flushing;
+  }
+  const canShare = (p) => shareEnabled && p.share && !!p.name;
+  window.addEventListener("online", () => flushOutbox());
+
   /* ================= Көмекші функциялар ================= */
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   // Тесттерге бөлінген пәндер: бос тесттерді жасырып, барлық сұрақтарды пәннің questions-іне жинаймыз
@@ -578,6 +684,18 @@
       saveBest(progressKey, correct);
       markToday(examId);
       const pct = Math.round((correct / total) * 100);
+      const prof = loadProfile();
+      if (supabaseEnabled && canShare(prof)) {
+        const title = `${exam.title} · ${subject.title}${test ? ` · ${test.title}` : ""}`;
+        const wrong = mistakes.slice().sort((a, b) => a.n - b.n)
+          .map((m) => `${m.n}. ${m.item.q || ""} | жауабы: ${m.item.options[m.chosen]} | дұрысы: ${m.item.options[m.item.answer]}`);
+        queueSupabase(supabaseRow("test", {
+          id: `test-${prof.sid}-${uid()}`, sid: prof.sid, name: prof.name, className: prof.className,
+          exam: examId, stream: streamId, subject: subject.title, title, testId: test ? test.id : null, key: progressKey,
+          correct, total, percent: pct, date: dayKey(new Date()),
+          details: wrong.length ? `Қателер (${wrong.length}):\n${wrong.join("\n")}` : "Қате жоқ",
+        }));
+      }
       app.innerHTML = `
         ${header()}
         <div class="quiz">
@@ -742,10 +860,10 @@
             <input type="text" id="profile-name" value="${esc(profile.name)}" placeholder="Мысалы: Айгерім Серікова" maxlength="60" autocomplete="name" required>
             <label for="profile-class"><strong>Сыныбың</strong></label>
             <input type="text" id="profile-class" value="${esc(profile.className)}" placeholder="Мысалы: 6 «А»" maxlength="20">
-            ${teacherEnabled ? `
+            ${shareEnabled ? `
             <label class="consent" for="profile-share">
               <input type="checkbox" id="profile-share" ${profile.share ? "checked" : ""}>
-              <span>Аты-жөнім, сыныбым, ҮБС нәтижелерім және орындалған мақсаттарым мұғалімге жіберілсін</span>
+              <span>Аты-жөнім, сыныбым, тест пен ҮБС нәтижелерім және орындалған мақсаттарым мұғалімге жіберілсін</span>
             </label>` : ""}
             <button class="btn btn--primary" type="submit">Сақтау</button>
           </form>`;
@@ -756,14 +874,14 @@
           <div class="profile__text">
             <span>Оқушы${profile.className ? ` · ${esc(profile.className)}` : ""}</span>
             <strong>${esc(profile.name)}</strong>
-            ${teacherEnabled ? `<em class="profile__share ${profile.share ? "is-on" : ""}">${profile.share ? "📤 Нәтижелер мұғалімге жіберіледі" : "Мұғалімге жіберу өшірулі"}</em>` : ""}
+            ${shareEnabled ? `<em class="profile__share ${profile.share ? "is-on" : ""}">${profile.share ? "📤 Нәтижелер мұғалімге жіберіледі" : "Мұғалімге жіберу өшірулі"}</em>` : ""}
           </div>
           <button class="chip chip--btn" id="name-edit">Өзгерту</button>
         </div>`;
     }
 
     function teacherHTML() {
-      if (!teacherEnabled) return "";
+      if (!shareEnabled) return "";
       if (!profile.share) return `<p class="teacher-status">Нәтижелер мұғалімге жіберілмейді. Қосу үшін профильдегі «Өзгерту» батырмасын бас.</p>`;
       const pending = data.ubs.filter((u) => u.sent !== true).length;
       if (syncing) return `<p class="teacher-status">⏳ Мұғалімге жіберіліп жатыр…</p>`;
@@ -774,7 +892,7 @@
 
     // Жіберілмеген ҮБС нәтижелерін және бүгінгі орындалған күнді мұғалімге жібереді
     async function syncTeacher() {
-      if (!teacherEnabled || !profile.share || !profile.name || syncing || teacherStatus === "fail") return;
+      if (!shareEnabled || !profile.share || !profile.name || syncing || teacherStatus === "fail") return;
       const today = dayKey(new Date());
       const ubsJobs = data.ubs.filter((u) => u.sent !== true);
       const dayJob = data.days[today] && !data.sentDays[today];
@@ -784,11 +902,12 @@
       const base = { sid: profile.sid, name: profile.name, className: profile.className, exam: examId, streak: streakOf(data.days, data.frozen) };
       let ok = true;
       for (const u of ubsJobs) {
-        if (await sendToTeacher(Object.assign({ type: "ubs", date: u.date, scores: u.scores }, base))) u.sent = true;
+        if (!u.rid) { u.rid = uid(); saveTracker(examId, data); } // Supabase-те бір ҮБС екі рет жазылмасын
+        if (await sendToTeacherAll(Object.assign({ type: "ubs", date: u.date, scores: u.scores, rid: u.rid }, base))) u.sent = true;
         else { ok = false; break; }
       }
       if (ok && dayJob) {
-        if (await sendToTeacher(Object.assign({ type: "day", date: today, subjects: data.done[today] || [] }, base))) data.sentDays[today] = true;
+        if (await sendToTeacherAll(Object.assign({ type: "day", date: today, subjects: data.done[today] || [] }, base))) data.sentDays[today] = true;
         else ok = false;
       }
       saveTracker(examId, data);
@@ -1129,12 +1248,18 @@
         e.preventDefault();
         const name = app.querySelector("#profile-name").value.trim().replace(/\s+/g, " ");
         if (!name) return;
+        const before = `${profile.name}|${profile.className}|${profile.share}`;
         profile.name = name;
         profile.className = app.querySelector("#profile-class").value.trim().replace(/\s+/g, " ");
         const share = app.querySelector("#profile-share");
         if (share) profile.share = share.checked;
         teacherStatus = null;
         saveProfile(profile);
+        // Аты-жөнін сақтағанда оны мұғалімге де жібереміз (келісім белгісі қойылса)
+        if (supabaseEnabled && canShare(profile) && before !== `${profile.name}|${profile.className}|${profile.share}`) {
+          queueSupabase(supabaseRow("profile", { id: `profile-${profile.sid}-${uid()}`, sid: profile.sid, name: profile.name,
+            className: profile.className, exam: examId, title: "Профиль сақталды", date: dayKey(new Date()) }));
+        }
         editingName = false;
         draw();
       });
@@ -1269,4 +1394,5 @@
 
   window.addEventListener("hashchange", router);
   router();
+  flushOutbox(); // бұрын жіберілмей қалған нәтижелер
 })();
